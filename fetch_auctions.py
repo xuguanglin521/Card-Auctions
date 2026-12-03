@@ -32,7 +32,7 @@ SEARCH_TERMS = [
     "Cooper Flagg", "Wembanyama", "Stephen Curry", "LeBron James",
     "Luka Doncic", "Gilgeous-Alexander", "Anthony Edwards",
     # soccer
-    "Messi", "Lamine Yamal", "Cristiano Ronaldo", "Haaland",
+    "Messi", "Lamine Yamal", "Cristiano Ronaldo", "Haaland","World Cup",
 ]
 
 
