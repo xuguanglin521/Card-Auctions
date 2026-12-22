@@ -51,6 +51,8 @@ CATEGORY_IDS = "261328"
 # Titles containing any of these words are dropped
 EXCLUDE_WORDS = [
     "reprint", "rp", "custom", "digital", "lot of", "you pick", "u pick",
+    # junk / off-brand grading companies (not PSA/BGS/SGC/CGC) - "grade 10" traps
+    "majesty grading", "gma grading", "wcg", "pro grading", "pgs", "hga",
     "pick your", "facsimile", "proxy", "break", "mystery", "repack",
 ]
 
@@ -196,6 +198,64 @@ def money(obj) -> float | None:
         return None
 
 
+GRADE_RE = re.compile(r"\b(PSA|BGS|SGC|CGC)\s?(10|9\.5|9|8\.5|8)\b", re.I)
+ROOKIE_WORDS = ["rookie", " rc ", " rc#", "1st bowman", "first bowman"]
+
+def parse_grade(title: str):
+    m = GRADE_RE.search(title or "")
+    return f"{m.group(1).upper()} {m.group(2)}" if m else None
+
+def serial_denominator(title: str):
+    dens = []
+    for m in SERIAL_RE.finditer(title or ""):
+        num, den = m.group(1), int(m.group(2))
+        if num and len(num) == 2 and len(m.group(2)) == 2 and int(num) + 1 == den:
+            continue
+        if den >= 1 and (num is None or int(num) <= den):
+            dens.append(den)
+    return min(dens) if dens else None
+
+def is_rookie(title: str) -> bool:
+    t = " " + (title or "").lower() + " "
+    return any(w in t for w in ROOKIE_WORDS)
+
+def candidate_score(r: dict, now: datetime) -> float:
+    """Heuristic shortlist score (NOT a comp): surfaces likely-mispriced cards
+    for the analyst step, which verifies real sold comps before recommending.
+    eBay Browse API has no sold-price access, so true comp filtering happens
+    downstream; this just ranks 500+ rows down to a reviewable shortlist."""
+    score = 0.0
+    price = r.get("current_bid") or 9999
+    if r["listing_type"] == "auction":
+        bids = r.get("bid_count") or 0
+        score += max(0, 30 - bids * 6)          # few/no bids = less competition
+        try:
+            ends = datetime.fromisoformat((r["ends_utc"] or "").replace("Z", "+00:00"))
+            hrs = (ends - now).total_seconds() / 3600
+            if 0 < hrs <= 6: score += 20        # ending soon, price may stay low
+            elif hrs <= 12: score += 10
+        except ValueError:
+            pass
+    else:
+        score += 12                              # new BIN+offer: seller may accept low offer
+    if r.get("grade"): score += 15              # graded = no condition risk, easy comp
+    if (r.get("grade") or "").endswith("10"): score += 8
+    den = r.get("serial_denominator")
+    if den:
+        score += 20 if den <= 25 else 14 if den <= 99 else 8 if den <= 199 else 3
+    if r.get("auto"): score += 12
+    if r.get("rookie"): score += 10
+    if price <= 100: score += 10                # cheap enough for fee-adjusted flip
+    elif price <= 250: score += 6
+    elif price > 800: score -= 8                # capital-heavy, thinner buyer pool
+    if r.get("matched") == "World Cup":
+        score -= 25  # keyword matches any player; analyst can still rescue real stars
+    fb = r.get("seller_feedback_score") or 0
+    if fb >= 500: score += 5
+    elif fb < 50: score -= 8                    # thin-feedback seller risk
+    return round(score, 1)
+
+
 def simplify(it: dict, term: str, kind: str) -> dict:
     seller = it.get("seller", {})
     bid = money(it.get("currentBidPrice")) or money(it.get("price"))
@@ -214,6 +274,9 @@ def simplify(it: dict, term: str, kind: str) -> dict:
         "numbered": is_numbered(it.get("title") or ""),
         "auto": is_auto(it.get("title") or ""),
         "condition": it.get("condition"),
+        "grade": parse_grade(it.get("title") or ""),
+        "serial_denominator": serial_denominator(it.get("title") or ""),
+        "rookie": is_rookie(it.get("title") or ""),
         "shipping": money((it.get("shippingOptions") or [{}])[0].get("shippingCost")),
         "url": it.get("itemWebUrl"),
         "image": (it.get("image") or {}).get("imageUrl"),
@@ -299,6 +362,14 @@ def main() -> int:
                 kept += 1
             print(f"{kind} | {term}: {len(found)} found, {kept} kept")
 
+    for r in rows:
+        r["candidate_score"] = candidate_score(r, now)
+    shortlist = sorted(rows, key=lambda r: -r["candidate_score"])[:60]
+    with open("shortlist.json", "w", encoding="utf-8") as f:
+        json.dump({"generated_utc": now.strftime("%Y-%m-%d %H:%M"),
+                   "note": "Top 60 by heuristic candidate_score; verify sold comps before buying",
+                   "count": len(shortlist), "items": shortlist},
+                  f, indent=1, ensure_ascii=False)
     rows.sort(key=lambda r: (r["listing_type"] != "auction",
                              r["ends_utc"] or "" if r["listing_type"] == "auction"
                              else "~" + (r["listed_utc"] or "")))
