@@ -375,7 +375,8 @@ def main() -> int:
                              else "~" + (r["listed_utc"] or "")))
     generated = now.strftime("%Y-%m-%d %H:%M")
     with open("auctions.json", "w", encoding="utf-8") as f:
-        json.dump({"generated_utc": generated, "count": len(rows), "items": rows},
+        json.dump({"generated_utc": generated, "count": len(rows), "items": rows,
+                   "shortlist": shortlist},
                   f, indent=1, ensure_ascii=False)
     write_markdown(rows, generated)
     n_auc = sum(r["listing_type"] == "auction" for r in rows)
