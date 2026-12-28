@@ -27,22 +27,45 @@ from datetime import datetime, timedelta, timezone
 # ---------------------------------------------------------------------------
 
 # One search per entry. Use the spelling sellers use in titles.
-SEARCH_TERMS = [
+# Core terms get the full per-term cap; extended terms (added 2026-12-28:
+# popular soccer/basketball stars + Spurs/Man Utd names) get one page each
+# so total runtime stays in the few-minutes range.
+CORE_TERMS = [
     # basketball
     "Cooper Flagg", "Wembanyama", "Stephen Curry", "LeBron James",
     "Luka Doncic", "Gilgeous-Alexander", "Anthony Edwards",
     # soccer
-    "Messi", "Lamine Yamal", "Cristiano Ronaldo", "Haaland","World Cup",
+    "Messi", "Lamine Yamal", "Cristiano Ronaldo", "Haaland", "World Cup",
 ]
+EXTENDED_TERMS = [
+    # popular soccer
+    "Mbappe", "Jude Bellingham", "Vinicius Junior", "Bukayo Saka",
+    "Harry Kane", "Kevin De Bruyne", "Mohamed Salah", "Son Heung", "Neymar",
+    # Manchester United
+    "Bruno Fernandes", "Marcus Rashford", "Wayne Rooney", "David Beckham",
+    "Eric Cantona", "Paul Scholes", "Ryan Giggs", "Alejandro Garnacho",
+    "Kobbie Mainoo",
+    # popular basketball
+    "Jayson Tatum", "Ja Morant", "Giannis", "Jokic", "Kevin Durant",
+    "Anthony Davis",
+    # San Antonio Spurs
+    "Tim Duncan", "Tony Parker", "Manu Ginobili", "David Robinson",
+    "Stephon Castle", "Dylan Harper",
+]
+SEARCH_TERMS = CORE_TERMS + EXTENDED_TERMS
 
 
 MIN_PRICE = 50          # price / current bid must be at least this (USD)
-MAX_PRICE = 1500        # and at most this; None = no cap
+# Cap is configurable: set CARD_MAX_PRICE env (e.g. in the workflow) to change;
+# default stays 1500. Empty/"none" = no cap.
+_max = os.environ.get("CARD_MAX_PRICE", "1500").strip().lower()
+MAX_PRICE = None if _max in ("", "none") else int(_max)
 HOURS_AHEAD = 24        # auctions: only those ending within this many hours
 
 INCLUDE_BEST_OFFER = True   # also fetch Buy It Now listings that accept offers
 NEW_LISTING_HOURS = 24      # best offer: only listings created in the last N hours
-MAX_PER_TERM = 600      # safety cap on results per search term
+MAX_PER_TERM = 600      # safety cap on results per core search term
+MAX_PER_EXTENDED_TERM = 200  # one page per extended term (runtime guard)
 ITEM_COUNTRY = "US"     # only items physically located in this country
 
 # eBay category 261328 = Sports Trading Card Singles (excludes boxes, lots, supplies)
@@ -117,9 +140,9 @@ def build_filter(now: datetime, kind: str) -> str:
 
 
 def search(token: str, term: str, flt: str, sort: str = "endingSoonest",
-           stop_before: str | None = None) -> list:
+           stop_before: str | None = None, max_per_term: int = MAX_PER_TERM) -> list:
     items, offset, limit = [], 0, 200
-    while offset < MAX_PER_TERM:
+    while offset < max_per_term:
         params = urllib.parse.urlencode({
             "q": term,
             "category_ids": CATEGORY_IDS,
@@ -169,7 +192,12 @@ def is_numbered(title: str) -> bool:
 
 
 def is_auto(title: str) -> bool:
-    words = " " + re.sub(r"[^a-z0-9]+", " ", title.lower()) + " "
+    t = title.lower()
+    # Topps "Signature Class" is a printed-signature insert, not an autograph;
+    # strip the phrase so "signature" alone does not mark it auto. A real auto
+    # in that product still matches via "auto"/"autograph" elsewhere in title.
+    t = t.replace("signature class", " ")
+    words = " " + re.sub(r"[^a-z0-9]+", " ", t) + " "
     return any(f" {w} " in words for w in AUTO_WORDS)
 
 
@@ -335,11 +363,13 @@ def main() -> int:
     for kind in kinds:
         flt = build_filter(now, kind)
         for term in SEARCH_TERMS:
+            cap = MAX_PER_TERM if term in CORE_TERMS else MAX_PER_EXTENDED_TERM
             try:
                 if kind == "auction":
-                    found = search(token, term, flt)
+                    found = search(token, term, flt, max_per_term=cap)
                 else:
-                    found = search(token, term, flt, sort="newlyListed", stop_before=since)
+                    found = search(token, term, flt, sort="newlyListed",
+                                   stop_before=since, max_per_term=cap)
             except Exception as e:  # keep going if one search fails
                 print(f"{kind} search failed for {term!r}: {e}", file=sys.stderr)
                 continue
@@ -364,10 +394,15 @@ def main() -> int:
 
     for r in rows:
         r["candidate_score"] = candidate_score(r, now)
-    shortlist = sorted(rows, key=lambda r: -r["candidate_score"])[:60]
+    shortlist = sorted(rows, key=lambda r: -r["candidate_score"])[:80]
+    # OBO hunting list (2026-12-28): top new Best Offer listings for the
+    # analyst to price against sold comps and suggest ~20%-below-market offers.
+    obo_shortlist = sorted(
+        (r for r in rows if r["listing_type"] == "best_offer"),
+        key=lambda r: -r["candidate_score"])[:40]
     with open("shortlist.json", "w", encoding="utf-8") as f:
         json.dump({"generated_utc": now.strftime("%Y-%m-%d %H:%M"),
-                   "note": "Top 60 by heuristic candidate_score; verify sold comps before buying",
+                   "note": "Top 80 by heuristic candidate_score; verify sold comps before buying",
                    "count": len(shortlist), "items": shortlist},
                   f, indent=1, ensure_ascii=False)
     rows.sort(key=lambda r: (r["listing_type"] != "auction",
@@ -376,7 +411,7 @@ def main() -> int:
     generated = now.strftime("%Y-%m-%d %H:%M")
     with open("auctions.json", "w", encoding="utf-8") as f:
         json.dump({"generated_utc": generated, "count": len(rows), "items": rows,
-                   "shortlist": shortlist},
+                   "shortlist": shortlist, "obo_shortlist": obo_shortlist},
                   f, indent=1, ensure_ascii=False)
     write_markdown(rows, generated)
     n_auc = sum(r["listing_type"] == "auction" for r in rows)
